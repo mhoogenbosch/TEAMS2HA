@@ -1,0 +1,154 @@
+name: Lock sync
+
+# Makes the lock-file updates Dependabot does not make, so master stays
+# releasable without a hand in between (lock_sync.py has the details):
+#
+# * security advisories that only the RustSec database knows about, fixed with
+#   `cargo update -p` as far as the existing requirements allow;
+# * the Tauri family, brought to the other side's major.minor when npm and
+#   Rust differ.
+#
+# The result goes through a pull request like any Dependabot update: CI, cargo
+# audit and clippy run on it, dependabot-auto-merge.yml merges it once they are
+# green and asks dep-release.yml for a release (an advisory fix goes out right
+# away, the rest waits for the bundle). What cannot be fixed this way (a new
+# major, a crate pinned by a dependency) is reported in one issue, which closes
+# itself once the problem is gone.
+#
+# Started daily before the scheduled dependency release, by
+# dependabot-auto-merge.yml after a merge that leaves Tauri mismatched, and by
+# hand.
+on:
+  schedule:
+    - cron: "37 1 * * *" # before dep-release.yml at 02:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: lock-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      BRANCH: deps/lock-sync
+      ISSUE_TITLE: "Lock sync: updates that need a hand"
+
+    steps:
+      # The branch is pushed with RELEASE_PAT, for the same reason the pull
+      # request is opened with it below; see dep-release.yml for why the token
+      # has to be chosen at checkout and not at the push.
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          token: ${{ secrets.RELEASE_PAT || github.token }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Update the lock files
+        id: sync
+        run: |
+          LOCK_SYNC_MESSAGE="$RUNNER_TEMP/message.txt" LOCK_SYNC_PROBLEMS="$RUNNER_TEMP/problems.md" \
+            python3 .github/scripts/lock_sync.py
+
+      # Opened with RELEASE_PAT because a pull request opened with GITHUB_TOKEN
+      # starts no workflows: no CI, so dependabot-auto-merge.yml (which waits
+      # for CI) would never merge it, and its CodeQL run fails with "workflow
+      # file issue" when it closes. With the PAT the pull request is the
+      # maintainer's, and dependabot-auto-merge.yml accepts this branch from
+      # the repository owner only.
+      - name: Open or update the pull request
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          PAT: ${{ secrets.RELEASE_PAT }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PAT:-}" ]; then
+            echo "::error::RELEASE_PAT is not set (or expired): a pull request from GITHUB_TOKEN gets no CI and is never merged. Set the secret and run this workflow again."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git commit -F "$RUNNER_TEMP/message.txt" -- tauri/src-tauri/Cargo.lock tauri/package-lock.json
+          # A pull request that is still waiting with the same content on the
+          # same master is left alone: a new commit would only rerun CI.
+          if git fetch --quiet origin "$BRANCH" 2>/dev/null &&
+             [ "$(git rev-parse FETCH_HEAD^)" = "$(git rev-parse HEAD^)" ] &&
+             git diff --quiet FETCH_HEAD HEAD; then
+            echo "deps/lock-sync already holds these updates on the current master."
+          else
+            # Force: the branch is rebuilt from master on every run, so a previous
+            # attempt's leftovers never ride along.
+            git push --force origin "$BRANCH"
+          fi
+          title=$(head -1 "$RUNNER_TEMP/message.txt")
+          { tail -n +3 "$RUNNER_TEMP/message.txt"; echo; echo "Merged by dependabot-auto-merge.yml once CI, cargo audit and clippy are green."; } > "$RUNNER_TEMP/body.md"
+          if number=$(GH_TOKEN="$PAT" gh pr view "$BRANCH" --repo "$REPO" --json number,state --jq 'select(.state == "OPEN") | .number') && [ -n "$number" ]; then
+            GH_TOKEN="$PAT" gh pr edit "$number" --repo "$REPO" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+            echo "Updated pull request #$number."
+          else
+            GH_TOKEN="$PAT" gh pr create --repo "$REPO" --base master --head "$BRANCH" \
+              --title "$title" --body-file "$RUNNER_TEMP/body.md" --label dependencies
+          fi
+
+      # Master caught up by itself (Dependabot got there first, or a hand-made
+      # fix landed): a pull request from an earlier run is now stale.
+      - name: Close a pull request that is no longer needed
+        if: steps.sync.outputs.changed == 'false'
+        run: |
+          set -euo pipefail
+          number=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh pr close "$number" --repo "$REPO" --delete-branch \
+              --comment "Master no longer needs these updates, closing."
+          fi
+
+      # One issue for whatever is left. It is only rewritten when the list
+      # changes, so a problem that persists does not comment every night, and
+      # it closes itself once the list is empty.
+      - name: Report what could not be fixed
+        if: always() && steps.sync.outcome == 'success'
+        run: |
+          set -euo pipefail
+          number=$(gh issue list --repo "$REPO" --state open --search "\"$ISSUE_TITLE\" in:title" \
+            --json number,title --jq ".[] | select(.title == \"$ISSUE_TITLE\") | .number" | head -1)
+          if [ "${{ steps.sync.outputs.problems }}" != "true" ]; then
+            if [ -n "$number" ]; then
+              gh issue close "$number" --repo "$REPO" --comment "Nothing left to fix by hand (run ${{ github.run_id }})."
+            fi
+            exit 0
+          fi
+          {
+            echo "The nightly lock sync could not fix these by updating the lock files:"
+            echo
+            cat "$RUNNER_TEMP/problems.md"
+            echo
+            echo "Usually a fix that needs a new major version, or a crate pinned by one of our dependencies."
+            echo "Fix it by hand, or add the advisory to \`tauri/src-tauri/.cargo/audit.toml\` with the reason."
+            echo "This issue closes itself once the list is empty."
+          } > "$RUNNER_TEMP/issue.md"
+          if [ -z "$number" ]; then
+            gh issue create --repo "$REPO" --title "$ISSUE_TITLE" --body-file "$RUNNER_TEMP/issue.md" --label dependencies
+          elif [ "$(gh issue view "$number" --repo "$REPO" --json body --jq .body)" != "$(cat "$RUNNER_TEMP/issue.md")" ]; then
+            gh issue edit "$number" --repo "$REPO" --body-file "$RUNNER_TEMP/issue.md"
+            gh issue comment "$number" --repo "$REPO" --body "The list changed (run ${{ github.run_id }})."
+          fi
