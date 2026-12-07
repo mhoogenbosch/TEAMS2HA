@@ -3,7 +3,7 @@
 All notable changes to this fork ([mhoogenbosch/TEAMS2HA](https://github.com/mhoogenbosch/TEAMS2HA)) are documented here.
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/). Original app by [jimmyeao](https://github.com/jimmyeao/TEAMS2HA).
 
-## [v1.5.34] — 2026-11-25 (dependency updates, now bundled)
+## [v1.5.34] — 2026-12-07 (dependency updates, now bundled)
 ### Changed
 - **Dependency updates now ship as one bundled release every four weeks** instead of one release per
   Dependabot group, which gave five releases in two weeks (v1.5.29 to v1.5.33). Security updates are
@@ -11,6 +11,13 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/). 
   as a false positive, and on a laptop without admin rights the user cannot restore it, so fewer releases
   means fewer chances of that. (NL: dependency-updates komen nu gebundeld, eens per vier weken;
   beveiligingsupdates blijven direct.)
+### Dependencies
+- Bump the cargo-minor-patch group across 1 directory with 2 updates (#100)
+- Bump the tauri crates to 2.13 in /tauri/src-tauri (#105)
+- Bump cookie, serde_json and url in /tauri/src-tauri (#104)
+- Bump cross-spawn from 7.0.6 to 7.1.2 in /tauri (#103)
+- Bump the npm-minor-patch group in /tauri with 6 updates (#102)
+- Bump vite in /tauri in the npm-minor-patch group (#99)
 
 ## [v1.5.33] — 2026-11-23 (dependency updates)
 ### Dependencies
@@ -500,6 +507,7 @@ this fork's own PRs (#95–#99); the commits below are the genuinely new parts, 
 ### Earlier versions (1.0.x – 1.2.x)
 These were the legacy **.NET / WPF** builds of Teams2HA (upstream). They relied on the Microsoft Teams local API, which Microsoft has since deprecated — the reason for the Rust/Tauri rewrite from v1.3.0 onward. The .NET source was removed from this fork after v1.3.7 (still available in the git history and upstream).
 
+[v1.5.34]: https://github.com/mhoogenbosch/TEAMS2HA/releases/tag/v1.5.34
 [v1.5.33]: https://github.com/mhoogenbosch/TEAMS2HA/releases/tag/v1.5.33
 [v1.5.32]: https://github.com/mhoogenbosch/TEAMS2HA/releases/tag/v1.5.32
 [v1.5.31]: https://github.com/mhoogenbosch/TEAMS2HA/releases/tag/v1.5.31
