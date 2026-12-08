@@ -12,7 +12,65 @@ permissions:
   contents: write
 
 jobs:
+  # A release that moves Tauri to a new minor is published as a pre-release:
+  # those are the updates that change behaviour most often, and nothing tests
+  # the app on real hardware before the auto-updater hands it out. The updater
+  # reads releases/latest, which GitHub never points at a pre-release, so the
+  # laptops keep their version until the start-test issue opened below is
+  # closed as completed (promote-release.yml).
+  #
+  # Compared with the release the updater serves now, not with the previous
+  # tag: a dependency release that lands while a Tauri pre-release still waits
+  # carries the same untested Tauri, so it stays a pre-release too.
+  kind:
+    runs-on: ubuntu-latest
+    outputs:
+      prerelease: ${{ steps.kind.outputs.prerelease }}
+      from: ${{ steps.kind.outputs.from }}
+      to: ${{ steps.kind.outputs.to }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Compare Tauri with the release the updater serves
+        id: kind
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Only "there is no release yet" (404) means a full release. Any other
+          # failure stops the build: guessing "full" would send an untested
+          # Tauri minor to every machine.
+          if ! latest=$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>"$RUNNER_TEMP/err"); then
+            if grep -q "HTTP 404" "$RUNNER_TEMP/err"; then
+              echo "No published release yet — a full release."
+              echo "prerelease=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            cat "$RUNNER_TEMP/err"
+            exit 1
+          fi
+          git show "$latest:tauri/src-tauri/Cargo.lock" > "$RUNNER_TEMP/served.lock"
+          python3 - "$latest" "$RUNNER_TEMP/served.lock" <<'PY'
+          import os, sys
+          sys.path.insert(0, ".github/scripts")
+          from tauri_versions import CARGO_LOCK, crate_versions, minor, newest
+
+          def tauri(path):
+              return newest(crate_versions(open(path, encoding="utf-8").read())["tauri"])
+
+          served, here = tauri(sys.argv[2]), tauri(CARGO_LOCK)
+          pre = minor(served) != minor(here)
+          print(f"Updater serves {sys.argv[1]} with tauri {served}; this build has tauri {here}"
+                f" — {'pre-release' if pre else 'full release'}.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"prerelease={str(pre).lower()}\nfrom={minor(served)}\nto={minor(here)}\n")
+          PY
+
   release:
+    needs: kind
     runs-on: windows-latest
 
     name: Build (${{ matrix.label }})
@@ -89,14 +147,17 @@ jobs:
           releaseName: Teams2HA ${{ github.ref_name }}
           releaseBody: Release notes worden door CI aangevuld / release notes are added by CI in a moment.
           releaseDraft: false
-          prerelease: false
+          prerelease: ${{ needs.kind.outputs.prerelease == 'true' }}
           args: --target ${{ matrix.target }}
 
   # Compose the real release notes once both builds have published: the tag's
   # section from CHANGELOG.md ("what's new") followed by the install template.
   notes:
-    needs: release
+    needs: [kind, release]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write # the start-test issue of a pre-release
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -111,6 +172,12 @@ jobs:
             found { print }
           ' CHANGELOG.md > section.md
           {
+            if [ "${{ needs.kind.outputs.prerelease }}" = "true" ]; then
+              echo "> [!IMPORTANT]"
+              echo "> **Pre-release:** this version moves Tauri from ${{ needs.kind.outputs.from }} to ${{ needs.kind.outputs.to }}. The auto-updater does not offer it until it has been started on one machine and promoted to a full release."
+              echo "> (NL: pre-release met een nieuwe Tauri-versie; de automatische update volgt pas na een starttest.)"
+              echo
+            fi
             if [ -s section.md ]; then
               echo "## What's new in $tag"
               echo
@@ -122,3 +189,36 @@ jobs:
             cat .github/RELEASE_TEMPLATE.md
           } > body.md
           gh release edit "$tag" --notes-file body.md
+
+      # One open start-test issue at a time: a newer pre-release takes over the
+      # open one, since promoting the newest is what reaches the laptops.
+      # Closing it as completed promotes the release (promote-release.yml).
+      - name: Open the start-test issue
+        if: needs.kind.outputs.prerelease == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.ref_name }}"
+          repo="${{ github.repository }}"
+          {
+            echo "\`$tag\` is published as a **pre-release**: it moves Tauri from ${{ needs.kind.outputs.from }} to ${{ needs.kind.outputs.to }}, and the auto-updater does not offer it yet."
+            echo
+            echo "1. Download the installer from https://github.com/$repo/releases/tag/$tag and install it on one machine."
+            echo "2. Start it: tray icon, MQTT connection to Home Assistant, a test call (camera and microphone state)."
+            echo "3. Works? **Close this issue as completed**: the release is promoted to latest and every machine updates itself."
+            echo "   Does not work? Close it as *not planned* and leave the release a pre-release."
+            echo
+            echo "(NL: starttest op één laptop; sluit dit issue als *completed* om de release vrij te geven.)"
+          } > "$RUNNER_TEMP/issue.md"
+          title="Start test $tag (Tauri ${{ needs.kind.outputs.to }})"
+          number=$(gh issue list --repo "$repo" --state open --label start-test --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --repo "$repo" --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+            gh issue comment "$number" --repo "$repo" --body "Superseded by $tag: test and promote that one instead."
+          else
+            gh label create start-test --repo "$repo" --color FBCA04 \
+              --description "Pre-release waiting for a start test before promotion" 2>/dev/null || true
+            gh issue create --repo "$repo" --title "$title" --body-file "$RUNNER_TEMP/issue.md" \
+              --label start-test --assignee "${{ github.repository_owner }}"
+          fi

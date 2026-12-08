@@ -3,6 +3,17 @@
 All notable changes to this fork ([mhoogenbosch/TEAMS2HA](https://github.com/mhoogenbosch/TEAMS2HA)) are documented here.
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/). Original app by [jimmyeao](https://github.com/jimmyeao/TEAMS2HA).
 
+## [v1.5.35] — 2026-12-08 (release automation)
+### Changed
+- **A release that moves Tauri to a new minor version is now published as a pre-release** and is not
+  offered by the auto-updater until it has been started on one machine: closing the "Start test" issue
+  as completed promotes it. Tauri minors are the updates that change behaviour most often. (NL: een
+  release met een nieuwe Tauri-minor komt eerst als pre-release; na een geslaagde starttest gaat hij
+  naar iedereen.)
+- **Security fixes Dependabot does not see are now picked up automatically.** A nightly lock sync
+  updates crates with a RustSec advisory as far as their version requirements allow, and keeps the npm
+  and Rust sides of Tauri on the same minor version, so neither blocks a release any more.
+
 ## [v1.5.34] — 2026-12-07 (dependency updates, now bundled)
 ### Changed
 - **Dependency updates now ship as one bundled release every four weeks** instead of one release per

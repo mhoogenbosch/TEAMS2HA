@@ -24,12 +24,14 @@ Two cases once a release goes out:
   version, because a build of master ships those changes either way.
 """
 
-import json
 import os
 import re
 import subprocess
 import sys
 from datetime import date, datetime, timedelta, timezone
+
+# The script's own directory is on sys.path, so the shared module imports directly.
+from tauri_versions import describe, read_mismatches
 
 REPO_URL = "https://github.com/mhoogenbosch/TEAMS2HA"
 CHANGELOG = "CHANGELOG.md"
@@ -197,37 +199,16 @@ def tauri_mismatches() -> list[str]:
     """Tauri pairs whose npm package and Rust crate differ in major.minor.
 
     `tauri build` refuses such a pair ("Found version mismatched Tauri packages").
-    The npm and cargo groups arrive as separate Dependabot pull requests, so after
-    one of them merges, master can briefly hold e.g. @tauri-apps/plugin-updater
-    2.14 next to tauri-plugin-updater 2.13. Releasing then tags a version whose
-    build is certain to fail: v1.5.21 on 2026-10-19. Waiting is enough, because
-    the other group's merge dispatches this workflow again, and the daily
-    scheduled run retries as well.
+    Releasing then tags a version whose build is certain to fail: v1.5.21 on
+    2026-10-19. lock-sync.yml brings the Rust side along after an npm
+    merge and dispatches this workflow again; the daily scheduled run retries as
+    well. Details in tauri_versions.py.
     """
     try:
-        lock = json.load(open("tauri/package-lock.json", encoding="utf-8"))
-        cargo = open("tauri/src-tauri/Cargo.lock", encoding="utf-8").read()
+        return [describe(pair) for pair in read_mismatches()]
     except OSError as err:
         print(f"::warning::Tauri version check skipped: {err}")
         return []
-    npm = {
-        path.removeprefix("node_modules/@tauri-apps/"): meta.get("version", "")
-        for path, meta in lock.get("packages", {}).items()
-        if path.startswith("node_modules/@tauri-apps/") and path.count("node_modules/") == 1
-    }
-    crates = dict(re.findall(r'\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"', cargo))
-
-    def minor(version: str) -> str:
-        return ".".join(version.split(".")[:2])
-
-    pairs = {"api": "tauri"} | {
-        name: f"tauri-{name}" for name in npm if name.startswith("plugin-")
-    }
-    return [
-        f"{crate} ({crates[crate]}) : @tauri-apps/{name} ({npm[name]})"
-        for name, crate in sorted(pairs.items())
-        if name in npm and crate in crates and minor(npm[name]) != minor(crates[crate])
-    ]
 
 
 def main() -> int:

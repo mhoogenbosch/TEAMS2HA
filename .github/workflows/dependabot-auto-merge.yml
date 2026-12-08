@@ -3,7 +3,8 @@ name: Dependabot auto-merge
 # Merges Dependabot's minor/patch pull requests once every check on the head
 # commit is green, then lets the Dependency release workflow decide whether a
 # new version is due (a security update goes out now, version updates wait for
-# the bundled release).
+# the bundled release). The pull requests of lock-sync.yml (branch
+# deps/lock-sync, opened by the repository owner's token) go the same way.
 #
 # Triggered by CI finishing rather than by the pull request itself: workflows
 # started by a Dependabot `pull_request` event get a read-only GITHUB_TOKEN and
@@ -18,7 +19,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
-  actions: write # to dispatch dep-release.yml
+  actions: write # to dispatch dep-release.yml and lock-sync.yml
 
 concurrency:
   group: dependabot-auto-merge-${{ github.event.workflow_run.head_branch }}
@@ -31,7 +32,8 @@ jobs:
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
-      startsWith(github.event.workflow_run.head_branch, 'dependabot/') &&
+      (startsWith(github.event.workflow_run.head_branch, 'dependabot/') ||
+       github.event.workflow_run.head_branch == 'deps/lock-sync') &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -41,6 +43,7 @@ jobs:
       REPO: ${{ github.repository }}
       BRANCH: ${{ github.event.workflow_run.head_branch }}
       HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      OWNER: ${{ github.repository_owner }}
 
     steps:
       # The workflow_run payload carries a branch and a sha but not the pull
@@ -53,11 +56,18 @@ jobs:
           # Draft is the natural way to park a Dependabot pull request by hand
           # (e.g. to keep it out of a release that is being cut), so a draft is
           # left alone rather than failing the merge step on it.
+          # lock-sync.yml opens its pull request with RELEASE_PAT, so its author
+          # is the repository owner; from anyone else that branch is not merged.
+          if [ "$BRANCH" = "deps/lock-sync" ]; then
+            authors="\"$OWNER\""
+          else
+            authors='"app/dependabot", "dependabot[bot]"'
+          fi
           number=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open \
             --json number,author,headRefOid,isDraft \
-            --jq ".[] | select(.author.login == \"app/dependabot\" or .author.login == \"dependabot[bot]\") | select(.headRefOid == \"$HEAD_SHA\") | select(.isDraft == false) | .number" | head -1)
+            --jq ".[] | select(.author.login | IN($authors)) | select(.headRefOid == \"$HEAD_SHA\") | select(.isDraft == false) | .number" | head -1)
           if [ -z "$number" ]; then
-            echo "No open, non-draft Dependabot pull request on $BRANCH at $HEAD_SHA — nothing to merge."
+            echo "No open, non-draft pull request from the expected author on $BRANCH at $HEAD_SHA — nothing to merge."
             echo "found=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -80,11 +90,19 @@ jobs:
       # that. For those the update type is derived from the title, which
       # Dependabot always writes as "bump <name> from X to Y": same major =
       # minor/patch, merge; different major, or no such title, stay open.
+      #
+      # lock-sync.yml only runs `cargo update -p` and `npm update` within the
+      # existing requirements, so its pull requests cannot hold a major bump.
       - name: Refuse major updates
         id: gate
         if: steps.pr.outputs.found == 'true'
         run: |
           set -euo pipefail
+          if [ "$BRANCH" = "deps/lock-sync" ]; then
+            echo "Lock sync pull request — updates within the existing requirements only."
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           message=$(gh api "repos/$REPO/commits/$HEAD_SHA" --jq '.commit.message')
           if ! grep -q 'update-type: version-update:semver-' <<<"$message"; then
             title=$(gh pr view "${{ steps.pr.outputs.number }}" --repo "$REPO" --json title --jq '.title')
@@ -136,14 +154,62 @@ jobs:
             echo "release=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Dependabot moves one side of Tauri at a time (npm group, or a single
+      # crate), and `tauri build` refuses npm and Rust at a different
+      # major.minor. Merging is fine as long as lock-sync.yml can bring the other
+      # side along afterwards, which it cannot when the matching version is not
+      # published yet, or a plugin pins the old one. This step tries exactly
+      # that on a scratch copy: master's scripts, the pull request's lock files.
+      # If the sides still differ, the pull request stays open and Dependabot's
+      # next run retries it; master never holds a pair that cannot be released.
+      #
+      # Not for lock-sync's own pull requests: they come out of this alignment
+      # already, and a mismatch on master it cannot fix must not also hold back
+      # an advisory fix.
+      - name: Checkout master
+        if: steps.gate.outputs.proceed == 'true' && steps.scope.outputs.release == 'true' && env.BRANCH != 'deps/lock-sync'
+        uses: actions/checkout@v7
+        with:
+          ref: master
+
+      - name: Check that the other side of Tauri can follow
+        id: tauri
+        if: steps.gate.outputs.proceed == 'true' && steps.scope.outputs.release == 'true' && env.BRANCH != 'deps/lock-sync'
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin "$HEAD_SHA"
+          git checkout "$HEAD_SHA" -- tauri/package.json tauri/package-lock.json \
+            tauri/src-tauri/Cargo.toml tauri/src-tauri/Cargo.lock
+          # ubuntu-latest has cargo and npm; nothing is built, only resolved.
+          # lock_sync.py writes changed= and problems= to this step's outputs:
+          # changed means master will need lock-sync after the merge, problems
+          # that the sides still differ.
+          python3 .github/scripts/lock_sync.py --tauri-only
+
+      - name: Leave the pull request open
+        if: steps.tauri.outputs.problems == 'true'
+        run: |
+          gh pr comment "${{ steps.pr.outputs.number }}" --repo "$REPO" --body \
+            "Not merged automatically: after this update the npm and Rust sides of Tauri would differ in major.minor, and lock-sync.yml cannot bring the other side along yet (see run ${{ github.run_id }}). Dependabot's next run tries again; merge by hand once the matching version exists."
+
+      # --match-head-commit: the checks above were watched for HEAD_SHA, and a
+      # push in the meantime (lock-sync force-pushes its branch, Dependabot
+      # rebases) must not be merged on the strength of them.
       - name: Merge
-        if: steps.gate.outputs.proceed == 'true'
-        run: gh pr merge "${{ steps.pr.outputs.number }}" --repo "$REPO" --squash --delete-branch
+        if: steps.gate.outputs.proceed == 'true' && steps.tauri.outputs.problems != 'true'
+        run: gh pr merge "${{ steps.pr.outputs.number }}" --repo "$REPO" --squash --delete-branch --match-head-commit "$HEAD_SHA"
+
+      # Its pull request goes through CI and comes back here; the release
+      # dispatched below waits for it, because dep-release.yml does not release
+      # while the sides differ.
+      - name: Bring the other side of Tauri along
+        if: steps.tauri.outputs.changed == 'true'
+        run: gh workflow run lock-sync.yml --repo "$REPO" --ref master
 
       # A push made with GITHUB_TOKEN starts no workflow, so the release chain
       # is dispatched explicitly — workflow_dispatch is exempt from that rule.
       # `due`: dep-release releases right away only for a security update, and
       # leaves version updates for the bundled release (see dep-release.yml).
       - name: Ask for a dependency release
-        if: steps.gate.outputs.proceed == 'true' && steps.scope.outputs.release == 'true'
+        if: steps.gate.outputs.proceed == 'true' && steps.tauri.outputs.problems != 'true' && steps.scope.outputs.release == 'true'
         run: gh workflow run dep-release.yml --repo "$REPO" --ref master -f mode=due

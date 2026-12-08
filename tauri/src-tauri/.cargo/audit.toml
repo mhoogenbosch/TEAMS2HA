@@ -1,0 +1,25 @@
+# cargo audit configuration, read from this directory by rust-audit.yml and
+# lock-sync.yml (both run `cargo audit` in tauri/src-tauri).
+#
+# All ignored advisories are for crates pinned deep in Tauri's own dependency
+# tree that we cannot upgrade directly. Un-ignore each once the upstream chain
+# drops its old constraint.
+[advisories]
+ignore = [
+    # rustls-webpki 0.102.8, pinned by rumqttc 0.25.1 (latest release), which
+    # only uses it for its error type. Certificates are verified by rustls 0.23
+    # through the 0.103.x copy, and that one is on a patched version (0.103.16
+    # since 02-11-2026).
+    "RUSTSEC-2026-0049",
+    "RUSTSEC-2026-0098",
+    "RUSTSEC-2026-0099",
+    "RUSTSEC-2026-0104",
+    "RUSTSEC-2026-0382",
+    # quick-xml 0.37.5, pulled via tauri-winrt-notification -> notify-rust
+    # (latest release, no upgrade available). It only parses toast XML this app
+    # generates itself, so the DoS-via-malicious-XML vector doesn't apply. The
+    # other quick-xml copy (build-time, via plist) is already on the patched
+    # 0.41.0.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+]

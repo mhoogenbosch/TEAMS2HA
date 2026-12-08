@@ -1,0 +1,50 @@
+name: Promote release
+
+# Closing a start-test issue (opened by release.yml for a pre-release) as
+# completed means the pre-release started fine on a real machine: it becomes a
+# full release and the latest one, which is what the auto-updater reads
+# (releases/latest/download/latest.json). Closing it as "not planned" leaves
+# the release a pre-release.
+#
+# Only collaborators can close an issue they did not open, and the issue is
+# opened by github-actions, so this cannot be triggered from outside.
+on:
+  issues:
+    types: [closed]
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  promote:
+    if: >-
+      github.event.issue.state_reason == 'completed' &&
+      contains(github.event.issue.labels.*.name, 'start-test')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      TITLE: ${{ github.event.issue.title }}
+      NUMBER: ${{ github.event.issue.number }}
+    steps:
+      - name: Promote the pre-release
+        run: |
+          set -euo pipefail
+          # Title: "Start test vX.Y.Z (Tauri A.B)"
+          tag=$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' <<<"$TITLE" | head -1)
+          if [ -z "$tag" ]; then
+            echo "::error::No vX.Y.Z in the issue title '$TITLE'."
+            exit 1
+          fi
+          if [ "$(gh release view "$tag" --repo "$REPO" --json isPrerelease --jq .isPrerelease)" != "true" ]; then
+            gh issue comment "$NUMBER" --repo "$REPO" --body "$tag is already a full release; nothing to do."
+            exit 0
+          fi
+          # The pre-release notice at the top of the notes no longer applies.
+          gh release view "$tag" --repo "$REPO" --json body --jq .body \
+            | awk 'BEGIN { skip = 1 } skip && /^> / { next } skip && /^$/ { skip = 0; next } { skip = 0; print }' \
+            > "$RUNNER_TEMP/body.md"
+          gh release edit "$tag" --repo "$REPO" --prerelease=false --latest --notes-file "$RUNNER_TEMP/body.md"
+          gh issue comment "$NUMBER" --repo "$REPO" \
+            --body "Promoted $tag to the latest release: the auto-updater offers it from now on."
