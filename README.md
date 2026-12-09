@@ -101,7 +101,7 @@ npm run tauri dev      # run locally
 npm run tauri build    # produce an installer
 ```
 
-Releases are produced by GitHub Actions on a `vX.Y.Z` tag (`.github/workflows/release.yml`), which builds x64 + ARM64, signs the updater artifacts and publishes `latest.json` alongside the installers.
+Releases are produced by GitHub Actions on a `vX.Y.Z` tag (`.github/workflows/release.yml`), which builds x64 + ARM64, signs the updater artifacts and publishes `latest.json` alongside the installers. Authenticode signing with a Certum certificate is prepared but switched off until configured; see [docs/CODESIGNING.md](docs/CODESIGNING.md).
 
 ## Changelog
 
