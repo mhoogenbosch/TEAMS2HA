@@ -72,6 +72,10 @@ jobs:
   release:
     needs: kind
     runs-on: windows-latest
+    # The "codesign" environment holds the SimplySign login secrets and only admits v* tags.
+    # Authenticode signing itself (docs/CODESIGNING.md) stays off until the repository variable
+    # CODESIGN is "certum"; without it the build is unsigned, as before.
+    environment: codesign
 
     name: Build (${{ matrix.label }})
     strategy:
@@ -135,6 +139,28 @@ jobs:
         run: npm ci
         working-directory: tauri
 
+      # Signs in to Certum SimplySign and hands Tauri a signCommand, so the app exe, the installer and
+      # the uninstaller are signed during the build, before the updater .sig files are computed.
+      # The two matrix jobs sign in one after the other (max-parallel: 1), so they never send the
+      # same TOTP code.
+      - name: Sign in for Authenticode signing
+        id: codesign
+        if: vars.CODESIGN == 'certum'
+        shell: pwsh
+        env:
+          CODESIGN_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CODESIGN_OTPAUTH: ${{ secrets.CERTUM_OTPAUTH }}
+          CODESIGN_THUMBPRINT_EXPECTED: ${{ vars.CERTUM_THUMBPRINT }}
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/codesign/Connect-SimplySign.ps1"
+          $conf = Join-Path $env:RUNNER_TEMP 'codesign.conf.json'
+          @{ bundle = @{ windows = @{ signCommand = @{
+              cmd  = 'pwsh'
+              args = @('-NoProfile', '-NonInteractive', '-File',
+                       (Join-Path $env:GITHUB_WORKSPACE '.github/scripts/codesign/Sign-File.ps1'), '%1')
+          } } } } | ConvertTo-Json -Depth 6 | Set-Content $conf -Encoding utf8
+          "args=--config $conf" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Build and publish release
         uses: tauri-apps/tauri-action@v1
         env:
@@ -148,7 +174,24 @@ jobs:
           releaseBody: Release notes worden door CI aangevuld / release notes are added by CI in a moment.
           releaseDraft: false
           prerelease: ${{ needs.kind.outputs.prerelease == 'true' }}
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }} ${{ steps.codesign.outputs.args }}
+
+      # Belt and braces: Sign-File.ps1 already fails the build on a signing error, but a signCommand
+      # that Tauri never called (a config change, a Tauri regression) would go unnoticed otherwise.
+      - name: Check the Authenticode signatures
+        if: vars.CODESIGN == 'certum'
+        shell: pwsh
+        run: |
+          $dir = "tauri/src-tauri/target/${{ matrix.target }}/release"
+          $files = @(Get-Item "$dir/teams2ha.exe") + @(Get-ChildItem "$dir/bundle/nsis/*-setup.exe")
+          $bad = $files | Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne 'Valid' }
+          $files | ForEach-Object { "{0}: {1}" -f $_.Name, (Get-AuthenticodeSignature $_.FullName).Status }
+          if ($bad) { throw "Not validly signed: $($bad.Name -join ', ')" }
+
+      - name: Sign out of SimplySign
+        if: always() && vars.CODESIGN == 'certum'
+        shell: pwsh
+        run: Get-Process SimplySignDesktop -ErrorAction SilentlyContinue | Stop-Process -Force
 
   # Compose the real release notes once both builds have published: the tag's
   # section from CHANGELOG.md ("what's new") followed by the install template.
