@@ -3,7 +3,13 @@
 All notable changes to this fork ([mhoogenbosch/TEAMS2HA](https://github.com/mhoogenbosch/TEAMS2HA)) are documented here.
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/). Original app by [jimmyeao](https://github.com/jimmyeao/TEAMS2HA).
 
-## [v1.5.35] — 2026-12-08 (release automation)
+## [Unreleased — v1.5.35]
+### Fixed
+- **Teams status no longer shows "Unknown" after the app restarts** (for example after an auto-update)
+  while your status has not changed. Teams only writes your status to its log when it changes, so the
+  current log often has none; the app now takes it from the newest of up to ten older Teams logs.
+  Ported from upstream jimmyeao/TEAMS2HA#186. (NL: na een herstart van de app toont de Teams-status
+  niet meer "Unknown" tot je status verandert; de app leest hem dan uit een ouder Teams-log.)
 ### Changed
 - **A release that moves Tauri to a new minor version is now published as a pre-release** and is not
   offered by the auto-updater until it has been started on one machine: closing the "Start test" issue
